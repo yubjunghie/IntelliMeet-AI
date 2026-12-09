@@ -2,6 +2,7 @@
 
 Streamlit 에 의존하지 않는 순수 함수 모음입니다.
 - 업종/상황별 프리셋과 프롬프트 생성
+- 다자 회의 화자(사람) 구분: 참석자 이름 반영, 화자 라벨 탐지·이름 치환
 - AI 출력 3분할(요약/대화록/마인드맵) 파싱
 - Word(.docx) / HTML(인쇄용) / Markdown / TXT / mailto 내보내기
 - 회의 직후 10초 팔로업 메시지 생성
@@ -48,8 +49,8 @@ PRESETS: Dict[str, Dict[str, str]] = {
 - **마무리:** ...
 
 ### 👥 3. 참석자(화자)별 주요 의견
-- **참석자 A:** ...
-- **참석자 B:** ...
+- **화자 1:** ...
+- **화자 2:** ...
 
 ### ✅ 4. 결정 사항 및 할 일 (Action Items)
 | 담당자 | 할 일 | 기한/비고 |
@@ -182,11 +183,19 @@ def build_analysis_prompt(
     preset_key: str = DEFAULT_PRESET,
     context_names: Sequence[str] = (),
     reference_url: str = "",
+    speaker_names: Sequence[str] = (),
+    diarize: bool = True,
 ) -> str:
-    """녹음 + 참고자료 동시 분석용 프롬프트."""
+    """녹음 + 참고자료 동시 분석용 프롬프트.
+
+    speaker_names: 참석자 이름(선택). 비우면 '화자 1', '화자 2' 로 자동 구분.
+    diarize: False 면 화자 라벨 없이 시간 순서대로만 정리.
+    """
     preset = get_preset(preset_key)
     context_names = [n for n in (context_names or []) if n]
     has_context = bool(context_names or reference_url)
+    names = [sanitize_speaker_name(n) for n in (speaker_names or [])]
+    names = [n for n in names if n]
 
     lines: List[str] = []
     lines.append(
@@ -212,6 +221,42 @@ def build_analysis_prompt(
     lines.append(
         "4. 숫자(금액·일정·수량·비율)와 고유명사는 들린 그대로 정확히 적고, 불확실하면 (불확실) 표시를 붙여 주세요."
     )
+
+    lines.append("")
+    if diarize:
+        lines.append("**[화자(사람) 구분 — 다자 회의 필수]**")
+        lines.append(
+            "이 녹음은 여러 사람이 대화합니다. 목소리 톤·말투·호칭·발언 맥락을 근거로 같은 사람의 발언을 "
+            "끝까지 일관되게 묶어 화자를 구분하세요. 한 사람을 두 명으로 나누거나, 두 사람을 한 명으로 합치지 마세요."
+        )
+        if names:
+            lines.append(f"- 참석자로 제공된 이름: {', '.join(names)}")
+            lines.append(
+                "- 발언 내용·호칭으로 대응이 분명한 화자는 위 이름을 그대로 쓰고, 확실하지 않은 화자는 "
+                "'화자 N'처럼 번호로 남기세요. 근거 없이 이름을 추정해 붙이지 마세요."
+            )
+            example_a = f"[{names[0]}]"
+            example_b = f"[{names[1]}]" if len(names) > 1 else "[화자 2]"
+        else:
+            lines.append(
+                "- 참석자 이름을 알 수 없으면 처음 등장한 순서대로 '화자 1', '화자 2'처럼 번호를 붙여 구분하세요."
+            )
+            example_a, example_b = "[화자 1]", "[화자 2]"
+        lines.append(
+            "- 대화록은 줄 맨 앞에 `**[화자 1]**` 형태의 굵은 대괄호 라벨을 두고, 화자가 바뀔 때마다 새 줄로 나누세요. "
+            "같은 사람의 연속 발언은 한 줄로 이어도 됩니다."
+        )
+        lines.append(
+            "- 요약 노트의 '참석자(화자)별 주요 의견'과 '할 일' 표에서도 같은 라벨(이름)을 써서 "
+            "누가 어떤 의견을 냈고 누구의 일인지 구분되게 하세요."
+        )
+        lines.append(f"- 표기 예: **{example_a}** 발언 내용 / **{example_b}** 발언 내용")
+    else:
+        lines.append("**[화자 구분 없음]**")
+        lines.append(
+            "이번에는 화자를 나누지 않습니다. 대화록은 시간 순서대로 이어서 작성하고 발화자 라벨을 붙이지 마세요. "
+            "다만 요약의 '주요 의견'과 '할 일' 표에는 확인된 역할·이름이 있으면 그대로 적어 주세요."
+        )
 
     if has_context:
         refs = ", ".join(context_names) if context_names else "첨부된 웹페이지"
@@ -252,7 +297,8 @@ def build_analysis_prompt(
     lines.append(f"# 📝 [행사유형] {event_title} 요약 리포트")
     lines.append("")
     lines.append(f"**일시:** {event_date} {event_time}")
-    lines.append("**주요 참석자:** (AI가 파악한 주요 화자 또는 역할)")
+    attendee_hint = ", ".join(names) if names else "(AI가 파악한 주요 화자 또는 역할)"
+    lines.append(f"**주요 참석자:** {attendee_hint}")
     lines.append(f"**회의 유형:** {preset['label']}")
     lines.append("")
     lines.append("---")
@@ -261,12 +307,19 @@ def build_analysis_prompt(
     lines.append("")
     lines.append(SECTION_DIVIDER)
     lines.append("")
-    lines.append("### 🗣️ 화자가 분리된 전체 대화록 (Full Transcript)")
-    lines.append(
-        "(전체 대화 내용을 누가 말했는지 명확히 분리하여 [참석자 A], [참석자 B] 와 같이 말머리를 달아 스크립트로 작성)"
-    )
-    lines.append("[참석자 A]: 안녕하세요, 회의 시작하겠습니다.")
-    lines.append("[참석자 B]: 네, 첫 번째 안건부터 보시죠...")
+    lines.append("### 🗣️ 화자가 구분된 전체 대화록 (Full Transcript)")
+    if diarize:
+        lines.append(
+            "(요약하지 말고 실제 발언을 옮기세요. 화자가 바뀔 때마다 줄을 바꾸고, 줄 맨 앞에 화자 라벨을 붙이세요. "
+            "말버릇·군더더기는 살짝 다듬어도 되지만 발언의 의미는 바꾸지 마세요.)"
+        )
+        example_a = f"[{names[0]}]" if names else "[화자 1]"
+        example_b = f"[{names[1]}]" if len(names) > 1 else "[화자 2]"
+        lines.append(f"**{example_a}** 안녕하세요, 회의 시작하겠습니다.")
+        lines.append(f"**{example_b}** 네, 첫 번째 안건부터 보시죠...")
+    else:
+        lines.append("(화자 라벨 없이 시간 순서대로 이어서 작성하세요.)")
+        lines.append("안녕하세요, 회의 시작하겠습니다. 네, 첫 번째 안건부터 보시죠...")
     lines.append("")
     lines.append(SECTION_DIVIDER)
     lines.append("")
@@ -299,6 +352,133 @@ def build_refine_prompt(source_text: str, instruction: str) -> str:
 전문적이고 깔끔한 비즈니스 문서 형태로 마크다운(표, 리스트 등)을 적극 활용하여 작성해 주세요.
 반드시 앞서 사용한 `{SECTION_DIVIDER}` 구분선도 동일하게 유지하여 문서의 구조를 살려주세요.
 """.strip()
+
+
+# ---------------------------------------------------------------------------
+# 2-1. 화자(사람) 구분 — 다자 회의
+# ---------------------------------------------------------------------------
+
+MAX_SPEAKERS = 12
+
+# '화자 1', '발언자 2', 'Speaker 3' / '참석자 A', '화자 B' 를 하나로 읽어들인다.
+_SPEAKER_TOKEN_RE = re.compile(
+    r"(?:화자|발언자|스피커|Speaker)\s*(\d+)"
+    r"|(?:참석자|화자|Speaker)\s*([A-Z])(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def sanitize_speaker_name(name: str, max_length: int = 20) -> str:
+    """화자 이름으로 쓸 수 있게 정리(마크다운·표 기호 제거)."""
+    cleaned = re.sub(r"[\[\]*_`<>|#\r\n\t]+", " ", str(name or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_length].strip()
+
+
+def parse_speaker_names(raw) -> List[str]:
+    """'김팀장, 박대리·이과장' 같은 입력을 이름 목록으로 바꾸고 중복을 뺸다."""
+    if not raw:
+        return []
+    if isinstance(raw, (list, tuple, set)):
+        parts: List[str] = [str(p) for p in raw]
+    else:
+        parts = re.split(r"[,，、;/|\n\r\t·•]+", str(raw))
+    names: List[str] = []
+    for part in parts:
+        name = sanitize_speaker_name(part)
+        if name and name not in names:
+            names.append(name)
+    return names[:MAX_SPEAKERS]
+
+
+def _normalize_speaker_token(match: "re.Match") -> str:
+    if match.group(1):
+        return f"화자 {int(match.group(1))}"
+    return f"참석자 {match.group(2).upper()}"
+
+
+def _label_regex(label: str) -> Optional[re.Pattern]:
+    """'화자 1' → 화자/발언자/Speaker + 1 (10을 잡지 않도록 뒤에 숫자 금지)."""
+    match = _SPEAKER_TOKEN_RE.fullmatch((label or "").strip())
+    if not match:
+        return None
+    if match.group(1):
+        return re.compile(
+            r"(?:화자|발언자|스피커|Speaker)\s*0*%d(?!\d)" % int(match.group(1)), re.IGNORECASE
+        )
+    return re.compile(
+        r"(?:참석자|화자|Speaker)\s*%s(?![A-Za-z0-9])" % re.escape(match.group(2).upper()),
+        re.IGNORECASE,
+    )
+
+
+def detect_speaker_labels(text: str, limit: int = MAX_SPEAKERS) -> List[str]:
+    """텍스트에 등장한 화자 라벨을 처음 나온 순서대로 돌려준다."""
+    labels: List[str] = []
+    for match in _SPEAKER_TOKEN_RE.finditer(text or ""):
+        label = _normalize_speaker_token(match)
+        if label not in labels:
+            labels.append(label)
+        if len(labels) >= limit:
+            break
+    return labels
+
+
+def has_speaker_labels(text: str) -> bool:
+    return bool(detect_speaker_labels(text, limit=1))
+
+
+def apply_speaker_names(text: str, mapping: Optional[Dict[str, str]] = None) -> str:
+    """'화자 1' → '김팀장' 처럼 화자 라벨을 이름으로 바꿔 전체 글에 반영한다.
+
+    대화록·요약·내보내기 텍스트에 모두 같은 함수를 쓴다.
+    """
+    if not text:
+        return ""
+    if not mapping:
+        return text
+
+    items: List[Tuple[re.Pattern, str]] = []
+    for label, raw_name in mapping.items():
+        target = sanitize_speaker_name(raw_name)
+        if not target or not label or target == str(label).strip():
+            continue
+        pattern = _label_regex(str(label)) or re.compile(re.escape(str(label).strip()))
+        items.append((pattern, target))
+
+    # '화자 10' → '화자 1' 로 잘못 치환되지 않도록 긴 라벨부터 처리한다.
+    items.sort(key=lambda item: -len(item[0].pattern))
+    result = text
+    for pattern, target in items:
+        result = pattern.sub(lambda _m, value=target: value, result)
+    return result
+
+
+def default_speaker_mapping(
+    labels: Sequence[str], names: Sequence[str] = ()
+) -> Dict[str, str]:
+    """탐지된 화자 라벨에 참석자 이름을 순서대로 채워 기본 매핑을 만든다."""
+    pool = [sanitize_speaker_name(n) for n in (names or [])]
+    pool = [n for n in pool if n]
+    mapping: Dict[str, str] = {}
+    index = 0
+    for label in labels or []:
+        if index < len(pool):
+            mapping[label] = pool[index]
+            index += 1
+        else:
+            mapping[label] = label
+    return mapping
+
+
+def speaker_label_summary(text: str, mapping: Optional[Dict[str, str]] = None) -> str:
+    """결과 화면에 보여줄 '화자 N(이름)' 요약 문자열."""
+    mapping = mapping or {}
+    parts = []
+    for label in detect_speaker_labels(text):
+        name = sanitize_speaker_name(mapping.get(label, ""))
+        parts.append(f"{label}({name})" if name and name != label else label)
+    return " · ".join(parts)
 
 
 # ---------------------------------------------------------------------------

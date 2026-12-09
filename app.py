@@ -26,6 +26,7 @@ from googleapiclient.http import MediaFileUpload, MediaIoBaseUpload
 
 from intellimeet_core import (
     DEFAULT_PRESET,
+    apply_speaker_names,
     build_analysis_prompt,
     build_export_text,
     build_followup_message,
@@ -35,13 +36,17 @@ from intellimeet_core import (
     clean_transcript,
     default_download_name,
     default_event_title,
+    default_speaker_mapping,
     detect_event_type,
+    detect_speaker_labels,
     extract_mermaid,
     get_preset,
     markdown_to_docx,
+    parse_speaker_names,
     preset_label,
     preset_options,
     safe_filename,
+    speaker_label_summary,
     split_sections,
 )
 
@@ -82,6 +87,8 @@ for key, default in (
     ("audio_ext", "webm"),
     ("run_preset", DEFAULT_PRESET),
     ("file_uploader_nonce", 0),
+    ("diarize", True),
+    ("speaker_names", []),
 ):
     if key not in st.session_state:
         st.session_state[key] = default
@@ -244,9 +251,9 @@ with st.container(border=True):
 # ---------------------------------------------------------------------------
 # ③ 상세 설정 + 참고자료
 # ---------------------------------------------------------------------------
-st.markdown("### ⚙️ 3단계 · 회의 정보와 참고자료 (선택)")
+st.markdown("### ⚙️ 3단계 · 회의 정보 · 화자 구분 · 참고자료 (선택)")
 
-with st.expander("회의 정보 · 참고자료 입력", expanded=False):
+with st.expander("회의 정보 · 참석자 · 참고자료 입력", expanded=False):
     st.caption("입력하지 않으면 오늘 날짜와 선택한 유형을 기준으로 기본값이 자동 설정됩니다.")
 
     default_title = default_event_title(datetime.today(), selected_preset)
@@ -261,6 +268,34 @@ with st.expander("회의 정보 · 참고자료 입력", expanded=False):
         "회의 진행 언어",
         ("한국어", "영어 (영문 원본 및 한글 번역본 동시 제공)"),
         horizontal=True,
+    )
+
+    st.markdown("---")
+    st.markdown("**👥 화자 구분 (여러 사람이 대화하는 회의)**")
+    st.caption(
+        "목소리 톤·말투·호칭을 근거로 화자를 나눠 대화록을 **[화자 1]**, **[화자 2]** 처럼 정리합니다. "
+        "참석자 이름을 넣으면 처음부터 그 이름으로 표시합니다."
+    )
+    diarize = st.checkbox(
+        "화자별로 나눠서 대화록 만들기",
+        value=True,
+        key="diarize_option",
+        help="끄면 발화자 구분 없이 시간 순서대로만 정리합니다.",
+    )
+    st.session_state.diarize = diarize
+    speaker_raw = st.text_input(
+        "참석자 이름 (선택 · 쉼표로 구분)",
+        placeholder="예: 김팀장, 박대리, 이과장",
+        key="speaker_names_input",
+        disabled=not diarize,
+        help="비워 두면 화자 1, 화자 2 처럼 번호로 자동 구분합니다. 분석 후 '화자 이름 바꾸기'로 언제든 바꿀 수 있습니다.",
+    )
+    speaker_names = parse_speaker_names(speaker_raw) if diarize else []
+    if speaker_names:
+        st.caption(f"참석자 {len(speaker_names)}명: {', '.join(speaker_names)} — 이 이름으로 화자를 구분해 정리합니다.")
+    st.caption(
+        "이 설정은 분석할 때 반영됩니다. 이미 분석한 녹음은 위의 '🔄 이 녹음 다시 분석하기'를 누르면 "
+        "새 설정으로 다시 정리합니다."
     )
 
     st.markdown("---")
@@ -381,6 +416,8 @@ if audio_bytes:
                     preset_key=selected_preset,
                     context_names=context_names,
                     reference_url=context_url,
+                    speaker_names=speaker_names,
+                    diarize=diarize,
                 )
                 files_to_send.append(prompt)
 
@@ -398,6 +435,11 @@ if audio_bytes:
                 st.session_state.event_date = str(event_date)
                 st.session_state.event_time = str(event_time)
                 st.session_state.preset_key = selected_preset
+                st.session_state.diarize = diarize
+                st.session_state.speaker_names = list(speaker_names)
+                # 새 녹음에는 이전 화자 이름 매핑을 물려주지 않는다.
+                for stale_key in [k for k in st.session_state.keys() if str(k).startswith("speaker_map_")]:
+                    del st.session_state[stale_key]
 
         except Exception as e:  # noqa: BLE001
             st.error(f"오류가 발생했습니다: {e}")
@@ -424,12 +466,33 @@ if st.session_state.first_pass_result:
     result_title = st.session_state.get("event_title", event_title)
     result_date = st.session_state.get("event_date", str(event_date))
 
-    display_text = st.session_state.post_process_result or st.session_state.first_pass_result
+    display_raw = st.session_state.post_process_result or st.session_state.first_pass_result
+    speaker_labels = detect_speaker_labels(display_raw)
+
+    speaker_mapping = {}
+    if speaker_labels:
+        default_map = default_speaker_mapping(speaker_labels, st.session_state.get("speaker_names", []))
+        with st.expander(f"👥 화자 이름 바꾸기 — {', '.join(speaker_labels)}", expanded=False):
+            st.caption(
+                "'화자 1'을 '김팀장'처럼 바꾸면 아래 요약·대화록과 Word·Markdown·HTML·TXT 내보내기에 모두 반영됩니다."
+            )
+            map_cols = st.columns(min(3, len(speaker_labels)))
+            for idx, label in enumerate(speaker_labels):
+                with map_cols[idx % len(map_cols)]:
+                    speaker_mapping[label] = st.text_input(
+                        label,
+                        value=default_map.get(label, label),
+                        key=f"speaker_map_{label}",
+                    )
+
+    display_text = apply_speaker_names(display_raw, speaker_mapping)
     sections = split_sections(display_text)
     summary_text, transcript_text, mindmap_text = sections["summary"], sections["transcript"], sections["mindmap"]
     event_type = detect_event_type(display_text, active_preset)
 
     st.caption(f"회의 유형: **{preset_label(active_preset)}** · 리포트 유형: **{event_type}**")
+    if speaker_labels:
+        st.caption(f"👥 화자: {speaker_label_summary(display_raw, speaker_mapping)}")
 
     tab_summary, tab_transcript, tab_mindmap = st.tabs(["📑 요약 노트", "🗣️ 전체 대화록", "🧠 마인드맵"])
 

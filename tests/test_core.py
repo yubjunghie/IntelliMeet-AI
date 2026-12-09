@@ -253,5 +253,175 @@ class TestFollowup(unittest.TestCase):
         self.assertNotIn("None", msg)
 
 
+class TestSpeakers(unittest.TestCase):
+    """다자 회의 화자 구분(사람 구분) 기능."""
+
+    SPEAKER_TEXT = """# 📝 [주간회의] 화자 구분 테스트
+
+**일시:** 2026-12-09 10:00
+**주요 참석자:** 화자 1, 화자 2, 화자 10
+
+### 👥 3. 참석자(화자)별 주요 의견
+- **화자 1:** 일정 단축을 우선하자
+- **화자 2:** 장비 발주 기간을 확인해야 한다
+
+### ✅ 4. 결정 사항 및 할 일 (Action Items)
+| 담당자 | 할 일 | 기한/비고 |
+|---|---|---|
+| 화자 1 | 시험 일정표 수정본 작성 | 12/11 |
+| 화자 2 | 장비 발주 견적 2곳 비교 | 12/12 |
+
+<!-- SECTION_DIVIDER -->
+
+### 🗣️ 화자가 구분된 전체 대화록 (Full Transcript)
+**[화자 1]** 오늘 안건부터 보시죠.
+**[화자 2]** 장비 발주 기간이 3주 걸립니다.
+**[화자 10]** 저는 다음 안건부터 참여하겠습니다.
+[참석자 A]: 참고만 하겠습니다.
+화자 1: 마무리하겠습니다.
+
+<!-- SECTION_DIVIDER -->
+
+### 🧠 회의 마인드맵 (Mind Map)
+```mermaid
+mindmap
+  root((화자 구분))
+    라벨
+```
+"""
+
+    def test_parse_speaker_names(self):
+        self.assertEqual(
+            core.parse_speaker_names("김팀장, 박대리·이과장; 최사원\n정인턴"),
+            ["김팀장", "박대리", "이과장", "최사원", "정인턴"],
+        )
+        self.assertEqual(core.parse_speaker_names("김팀장, 김팀장"), ["김팀장"])
+        self.assertEqual(core.parse_speaker_names(""), [])
+        self.assertEqual(core.parse_speaker_names(None), [])
+        self.assertEqual(core.parse_speaker_names(["김팀장", " 박대리 "]), ["김팀장", "박대리"])
+
+    def test_parse_speaker_names_strips_markdown(self):
+        self.assertEqual(core.parse_speaker_names("**[김팀장]**"), ["김팀장"])
+
+    def test_prompt_asks_for_speaker_split_without_names(self):
+        prompt = core.build_analysis_prompt(
+            event_title="2026년 12월 09일 회의", event_date="2026-12-09", event_time="10:00"
+        )
+        self.assertIn("화자(사람) 구분", prompt)
+        self.assertIn("화자 1", prompt)
+        self.assertIn("화자 2", prompt)
+        self.assertIn("화자가 바뀔 때마다", prompt)
+        self.assertIn("누구의 일인지", prompt)
+        self.assertNotIn("**참석자 A:**", prompt)
+
+    def test_prompt_uses_given_attendee_names(self):
+        prompt = core.build_analysis_prompt(
+            event_title="2026년 12월 09일 회의",
+            event_date="2026-12-09",
+            event_time="10:00",
+            speaker_names=["김팀장", "박대리", "이과장"],
+        )
+        self.assertIn("참석자로 제공된 이름: 김팀장, 박대리, 이과장", prompt)
+        self.assertIn("**[김팀장]** 발언 내용", prompt)
+        self.assertIn("**주요 참석자:** 김팀장, 박대리, 이과장", prompt)
+        # 이름을 추정해 붙이지 말라는 지시가 함께 있어야 한다.
+        self.assertIn("근거 없이 이름을 추정해 붙이지 마세요", prompt)
+
+    def test_prompt_single_name_keeps_numbered_example(self):
+        prompt = core.build_analysis_prompt(
+            event_title="회의", event_date="2026-12-09", event_time="10:00", speaker_names=["김팀장"]
+        )
+        self.assertIn("**[김팀장]** 발언 내용 / **[화자 2]**", prompt)
+
+    def test_prompt_diarize_off(self):
+        prompt = core.build_analysis_prompt(
+            event_title="회의", event_date="2026-12-09", event_time="10:00", diarize=False
+        )
+        self.assertIn("화자 구분 없음", prompt)
+        self.assertIn("발화자 라벨을 붙이지 마세요", prompt)
+
+    def test_detect_speaker_labels(self):
+        labels = core.detect_speaker_labels(self.SPEAKER_TEXT)
+        self.assertEqual(labels, ["화자 1", "화자 2", "화자 10", "참석자 A"])
+        self.assertEqual(core.detect_speaker_labels("화자가 없습니다"), [])
+        self.assertTrue(core.has_speaker_labels(self.SPEAKER_TEXT))
+        self.assertFalse(core.has_speaker_labels("일반 회의록"))
+
+    def test_detect_speaker_labels_english(self):
+        self.assertEqual(core.detect_speaker_labels("Speaker 1: hi\nSpeaker 2: hello"), ["화자 1", "화자 2"])
+
+    def test_apply_speaker_names_replaces_all_forms_without_touching_10(self):
+        mapping = {"화자 1": "김팀장", "화자 2": "박대리", "참석자 A": "이과장"}
+        renamed = core.apply_speaker_names(self.SPEAKER_TEXT, mapping)
+        self.assertIn("**[김팀장]** 오늘 안건부터 보시죠.", renamed)
+        self.assertIn("**[박대리]** 장비 발주 기간이 3주 걸립니다.", renamed)
+        self.assertIn("| 김팀장 | 시험 일정표 수정본 작성 |", renamed)
+        self.assertIn("- **김팀장:** 일정 단축을 우선하자", renamed)
+        self.assertIn("김팀장: 마무리하겠습니다.", renamed)
+        self.assertIn("[이과장]: 참고만 하겠습니다.", renamed)
+        # 매핑에 없는 화자 10 과 숫자 10 은 그대로 남아야 한다.
+        self.assertIn("**[화자 10]** 저는 다음 안건부터", renamed)
+        self.assertNotIn("화자 1]", renamed)
+        self.assertNotIn("화자 2]", renamed)
+
+    def test_apply_speaker_names_handles_number_prefix(self):
+        text = "**[화자 10]** 열번째\n**[화자 1]** 첫번째"
+        renamed = core.apply_speaker_names(text, {"화자 1": "김팀장", "화자 10": "최사원"})
+        self.assertIn("**[최사원]** 열번째", renamed)
+        self.assertIn("**[김팀장]** 첫번째", renamed)
+
+    def test_apply_speaker_names_identity_and_empty(self):
+        self.assertEqual(core.apply_speaker_names("화자 1: 안녕", {"화자 1": "화자 1"}), "화자 1: 안녕")
+        self.assertEqual(core.apply_speaker_names("화자 1: 안녕", {}), "화자 1: 안녕")
+        self.assertEqual(core.apply_speaker_names("", {"화자 1": "김팀장"}), "")
+        self.assertEqual(core.apply_speaker_names(None, {"화자 1": "김팀장"}), "")
+
+    def test_sanitize_speaker_name(self):
+        self.assertEqual(core.sanitize_speaker_name(" **김팀장** "), "김팀장")
+        self.assertEqual(core.sanitize_speaker_name("a|b"), "a b")
+        self.assertLessEqual(len(core.sanitize_speaker_name("가" * 100)), 20)
+
+    def test_default_speaker_mapping(self):
+        self.assertEqual(
+            core.default_speaker_mapping(["화자 1", "화자 2", "화자 3"], ["김팀장", "박대리"]),
+            {"화자 1": "김팀장", "화자 2": "박대리", "화자 3": "화자 3"},
+        )
+        self.assertEqual(core.default_speaker_mapping(["화자 1"]), {"화자 1": "화자 1"})
+
+    def test_speaker_label_summary(self):
+        self.assertEqual(
+            core.speaker_label_summary("화자 1: 안녕\n화자 2: 네", {"화자 1": "김팀장"}),
+            "화자 1(김팀장) · 화자 2",
+        )
+
+    def test_sections_and_followup_use_renamed_speakers(self):
+        renamed = core.apply_speaker_names(self.SPEAKER_TEXT, {"화자 1": "김팀장", "화자 2": "박대리"})
+        sections = core.split_sections(renamed)
+        self.assertIn("김팀장", sections["summary"])
+        self.assertIn("**[박대리]**", sections["transcript"])
+        followup = core.build_followup_message(sections["summary"], "화자 구분 테스트", "2026-12-09")
+        self.assertIn("김팀장: 시험 일정표 수정본 작성 (~12/11)", followup)
+        self.assertIn("박대리: 장비 발주 견적 2곳 비교 (~12/12)", followup)
+
+    def test_export_keeps_renamed_speakers(self):
+        renamed = core.apply_speaker_names(self.SPEAKER_TEXT, {"화자 1": "김팀장", "화자 2": "박대리"})
+        export_text = core.build_export_text(core.split_sections(renamed))
+
+        doc_stream = core.markdown_to_docx(export_text, title="화자 구분 테스트", event_type="주간회의")
+        doc = Document(io.BytesIO(doc_stream.getvalue()))
+        paragraphs = "\n".join(p.text for p in doc.paragraphs)
+        self.assertIn("김팀장", paragraphs)
+        self.assertIn("박대리", paragraphs)
+        self.assertNotIn("화자 1]", paragraphs)
+
+        html_doc = core.build_html_document(export_text, title="화자 구분 테스트")
+        self.assertIn("김팀장", html_doc)
+        self.assertIn("박대리", html_doc)
+        self.assertNotIn("화자 1]", html_doc)
+
+        transcript_txt = core.clean_transcript(core.split_sections(renamed)["transcript"])
+        self.assertIn("**[김팀장]** 오늘 안건부터 보시죠.", transcript_txt)
+
+
 if __name__ == "__main__":
     unittest.main()
