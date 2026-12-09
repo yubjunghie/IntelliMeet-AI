@@ -6,3 +6,5 @@ python-docx
 requests
 beautifulsoup4
 markdown
+google-auth
+google-api-python-client
